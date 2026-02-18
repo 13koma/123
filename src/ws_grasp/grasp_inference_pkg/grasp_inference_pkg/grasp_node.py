@@ -1,3 +1,4 @@
+# grasp_node.py  (UPDATED)
 from __future__ import annotations
 
 import numpy as np
@@ -68,6 +69,7 @@ def transform_to_matrix(t) -> np.ndarray:
     return T
 
 
+# Fallback only for optical->camera_link; kept for compatibility
 R_OPTICAL_TO_LINK = np.array(
     [
         [0.0, 0.0, 1.0],
@@ -86,12 +88,22 @@ class HeightmapNode(Node):
 
         # ---- params ----
         self.declare_parameter("pcd_topic", "/camera/camera/depth/color/points")
-        self.declare_parameter("target_frame", "camera_link")
+
+        # IMPORTANT:
+        # For Isaac-5 "base" pipeline, heightmap should be built in a fixed frame (robot base),
+        # so plane_min/max match CAMERA_WORKSPACE from your sim config.
+        self.declare_parameter("target_frame", "base")
 
         self.declare_parameter("hm_size", 224)
         self.declare_parameter("hm_resolution", 0.001)
-        self.declare_parameter("plane_min", [-0.224, -0.224])
-        self.declare_parameter("plane_max", [0.224, 0.224])
+
+        # Defaults taken from your Isaac config (CAMERA_WORKSPACE after subtracting ROBOT_POS),
+        # example values:
+        #   plane_min = [0.438, 0.888]
+        #   plane_max = [0.662, 1.112]
+        # Override via YAML if your real setup differs.
+        self.declare_parameter("plane_min", [0.438, 0.888])
+        self.declare_parameter("plane_max", [0.662, 1.112])
 
         self.declare_parameter("out_prefix", "heightmap")
         self.declare_parameter("fallback_optical_to_link", True)
@@ -170,13 +182,16 @@ class HeightmapNode(Node):
         self.get_logger().info(f"target_frame: '{self.target_frame or '[use msg.frame_id]'}'")
         self.get_logger().info("Heightmap mapping: height_axis=X, plane_axes=(Y,Z)")
         self.get_logger().info(
+            f"plane_min={self.spec.plane_min.tolist()} plane_max={self.spec.plane_max.tolist()} "
+            f"res={self.spec.resolution} size={self.spec.size}"
+        )
+        self.get_logger().info(
             f"Seg model: {seg_model_path} | imgsz={self.seg_imgsz} "
             f"conf={self.seg_conf} iou={self.seg_iou} "
             f"mask_persist={self.seg_mask_persist} frames"
         )
         self.get_logger().info(
-            f"Accumulation: {self.accumulate_n} frames, "
-            f"min_coverage={self.min_coverage * 100:.0f}%"
+            f"Accumulation: {self.accumulate_n} frames, min_coverage={self.min_coverage * 100:.0f}%"
         )
 
     def _try_lookup_tf(self, target: str, source: str, stamp: Time):
@@ -196,12 +211,6 @@ class HeightmapNode(Node):
             )
 
     def _segment_union_mask(self, rgb_u8: np.ndarray) -> np.ndarray:
-        """Return HxW uint8 mask: 0=background, 255=object (union of all instance masks).
-
-        Applies temporal smoothing: when YOLO detects nothing on the
-        current frame, the last valid mask is reused for up to
-        ``seg_mask_persist_frames`` consecutive misses.
-        """
         img_bgr = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
         r = self.seg.predict(
             source=img_bgr,
@@ -224,26 +233,14 @@ class HeightmapNode(Node):
             self._mask_miss_count = 0
             return union
 
-        # YOLO returned empty — try to reuse cached mask
         self._mask_miss_count += 1
-
         if (
             self._last_valid_mask is not None
             and self._last_valid_mask.shape == (H, W)
             and self._mask_miss_count <= self.seg_mask_persist
         ):
-            self.get_logger().debug(
-                f"Seg miss #{self._mask_miss_count}/{self.seg_mask_persist}, "
-                f"reusing cached mask"
-            )
             return self._last_valid_mask
 
-        # Cache expired or never existed
-        if self._mask_miss_count == self.seg_mask_persist + 1:
-            self.get_logger().warning(
-                f"Seg missed {self._mask_miss_count} frames in a row, "
-                f"mask cache expired — publishing empty mask"
-            )
         return np.zeros((H, W), dtype=np.uint8)
 
     def _on_pcd(self, msg: PointCloud2) -> None:
@@ -299,8 +296,7 @@ class HeightmapNode(Node):
                 if not self._tf_error_printed:
                     self._tf_error_printed = True
                     self.get_logger().error(
-                        f"TF lookup failed ({src_frame} -> {tgt_frame}): {e}\n"
-                        f"Will {'use fallback optical->link rotation' if self.fallback_opt2link else 'skip transform'}."
+                        f"TF lookup failed ({src_frame} -> {tgt_frame}): {e}"
                     )
                 if self.fallback_opt2link and src_frame.endswith("_optical_frame") and tgt_frame == "camera_link":
                     R = R_OPTICAL_TO_LINK
@@ -317,17 +313,13 @@ class HeightmapNode(Node):
                 xyz = xyz_flat_out.reshape(H, W, 3)
                 out_frame = tgt_frame
 
-        # ---- segmentation mask on image plane (H,W) ----
         mask_u8 = self._segment_union_mask(rgb)
 
-        # ---- build heightmap for THIS frame ----
         color_hm, height_hm, mask_hm = build_heightmaps(
             rgb_u8=rgb, xyz=xyz, spec=self.spec, mask_u8=mask_u8
         )
 
-        # ---- merge into accumulator (fill pixels that have data) ----
         has_data = height_hm != 0
-        new_pixels = int(has_data.sum())
         self._acc_color[has_data] = color_hm[has_data]
         self._acc_height[has_data] = height_hm[has_data]
         self._acc_mask[has_data] = mask_hm[has_data]
@@ -338,29 +330,13 @@ class HeightmapNode(Node):
         filled = int(np.count_nonzero(self._acc_height))
         coverage = filled / total_px
 
-        self.get_logger().info(
-            f"Frame {self._acc_count}/{self.accumulate_n} | "
-            f"this={new_pixels}px | acc={filled}/{total_px} "
-            f"({coverage * 100:.1f}%)"
-        )
-
-        # ---- check if ready to publish ----
         if self._acc_count < self.accumulate_n:
             return
 
-        # ---- publish accumulated heightmap ----
         if coverage < self.min_coverage:
-            self.get_logger().warning(
-                f"Coverage {coverage * 100:.1f}% < {self.min_coverage * 100:.1f}% "
-                f"after {self.accumulate_n} frames — skipping, resetting"
-            )
             self._reset_accumulator()
             return
 
-        self.get_logger().info(
-            f"Publishing accumulated heightmap: {filled}px "
-            f"({coverage * 100:.1f}% coverage) from {self._acc_count} frames"
-        )
         self._publish_heightmaps(msg.header.stamp, out_frame)
         self._reset_accumulator()
 
@@ -385,7 +361,6 @@ class HeightmapNode(Node):
         msg_height.header.frame_id = frame_id
         self.pub_hm_height.publish(msg_height)
 
-        # height_vis
         hm = height_hm
         finite_h = np.isfinite(hm) & (hm != 0)
         vis = np.zeros_like(hm, dtype=np.uint8)
@@ -413,3 +388,7 @@ def main() -> None:
     rclpy.spin(node)
     node.destroy_node()
     rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

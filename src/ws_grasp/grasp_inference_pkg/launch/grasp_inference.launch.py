@@ -1,13 +1,29 @@
+# grasp_base.launch.py
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 import os
 
+
 def generate_launch_description():
     pkg_share = get_package_share_directory("grasp_inference_pkg")
 
-    model_path = os.path.join(pkg_share, "models", "model_5700.pth")
-    seg_model_path = os.path.join(pkg_share, "models", "yolo_finetuned.pt")  # положите сюда веса (или укажите свой путь)
+    # 1) ЧЕКПОИНТ: имя файла я не могу знать заранее, поэтому тут дефолт.
+    # Поменяйте "checkpoint_base.pt" на ваше реальное имя.
+    model_path = os.path.join(pkg_share, "models", "checkpoint_base.pt")
+
+    seg_model_path = os.path.join(pkg_share, "models", "yolo_finetuned.pt")
+
+    # 2) TF-ФРЕЙМ: в сим-конфиге нет строки TF, поэтому дефолт.
+    # Если у вас в TF база называется иначе — поменяйте.
+    target_frame = "base_link"
+
+    # --- значения из вашего Isaac-конфига ---
+    hm_size = 224
+    hm_resolution = 0.001  # HEIGHTMAP_RESOLUTION
+    plane_min = [0.438, 0.888]
+    plane_max = [0.662, 1.112]
+    grasp_depth_offset = 0.03  # GRASP_DEPTH (base mode)
 
     return LaunchDescription([
         Node(
@@ -17,26 +33,31 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "pcd_topic": "/camera/camera/depth/color/points",
-                "target_frame": "camera_link",
-                "hm_size": 224,
-                "hm_resolution": 0.002,
-                "plane_min": [-0.224, -0.224],
-                "plane_max": [0.224, 0.224],
+                "target_frame": target_frame,
+
+                "hm_size": hm_size,
+                "hm_resolution": hm_resolution,
+                "plane_min": plane_min,
+                "plane_max": plane_max,
                 "out_prefix": "heightmap",
 
-                # YOLOv8-seg
+                # YOLO
                 "seg_model_path": seg_model_path,
                 "seg_imgsz": 640,
                 "seg_conf": 0.25,
                 "seg_iou": 0.7,
                 "seg_force_cpu": False,
+                "seg_mask_persist_frames": 5,
+
+                "accumulate_frames": 10,
+                "min_coverage": 0.02,
             }]
         ),
 
         Node(
             package="grasp_inference_pkg",
             executable="model_forward",
-            name="model_forward",
+            name="grasp_inference_node",
             output="screen",
             parameters=[{
                 "color_topic": "/heightmap_node/heightmap/color",
@@ -45,12 +66,19 @@ def generate_launch_description():
 
                 "model_path": model_path,
                 "force_cpu": False,
-                "grasp_depth_offset": 0.0,
+
+                "hm_size": hm_size,
+                "hm_resolution": hm_resolution,
+                "plane_min": plane_min,
+                "grasp_depth_offset": grasp_depth_offset,
+
                 "sync_slop": 0.1,
-                "hm_size": 224,
-                "hm_resolution": 0.002,
-                "plane_min": [-0.224, -0.224],
-                "num_rotations": 16,
+
+                "q_blur_sigma": 3.0,
+                "pose_ema_alpha": 0.4,
+
+                "target_frame": target_frame,
+                "transform_timeout": 1.0,
             }]
         )
     ])
