@@ -18,6 +18,52 @@ class HeightmapSpec:
     plane_axes: tuple[int, int] = (1, 2)
 
 
+def depth_to_xyz(
+    depth: np.ndarray,
+    K: np.ndarray,
+    frame_optical_to_link: Tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """
+    Unproject depth image to 3D points in camera_link (or optical if frame_optical_to_link is None).
+
+    Args:
+        depth: (H, W) float32 in meters. Invalid (0, nan, inf) produce nan in xyz.
+        K: 3x3 camera matrix; K[0,0]=fx, K[1,1]=fy, K[0,2]=cx, K[1,2]=cy.
+        frame_optical_to_link: Optional (R, t) with R (3,3), t (3,); P_link = R @ P_optical + t.
+
+    Returns:
+        xyz: (H, W, 3) float32 in link frame (or optical if frame_optical_to_link is None).
+    """
+    H, W = depth.shape
+    fx = float(K[0, 0])
+    fy = float(K[1, 1])
+    cx = float(K[0, 2])
+    cy = float(K[1, 2])
+
+    v = np.arange(H, dtype=np.float32)
+    u = np.arange(W, dtype=np.float32)
+    uu, vv = np.meshgrid(u, v)
+
+    z = np.asarray(depth, dtype=np.float32).copy()
+    valid = np.isfinite(z) & (z > 0)
+    z[~valid] = np.nan
+
+    x_opt = (uu - cx) * z / fx
+    y_opt = (vv - cy) * z / fy
+
+    xyz_opt = np.stack([x_opt, y_opt, z], axis=-1)
+
+    if frame_optical_to_link is None:
+        return xyz_opt
+
+    R, t = frame_optical_to_link
+    R = np.asarray(R, dtype=np.float32)
+    t = np.asarray(t, dtype=np.float32).ravel()[:3]
+    # (H,W,3) @ (3,3).T -> (H,W,3): for each point apply P_link = R @ P_opt + t
+    xyz_link = np.einsum("...j,ji->...i", xyz_opt, R.T) + t
+    return xyz_link
+
+
 def build_heightmaps(
     rgb_u8: np.ndarray,               # (H,W,3) uint8
     xyz: np.ndarray,                  # (H,W,3) float32
@@ -25,11 +71,11 @@ def build_heightmaps(
     mask_u8: np.ndarray | None = None # (H,W) uint8, 0 background, >0 object
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    принимает на вход
+    Принимает на вход:
         rgb_u8 (H,W,3) uint8
         xyz (H,W,3) float32 из ф-ии depth_to_xyz
-        spec - сепцификации Heightmap
-        mask_u8 из под Yolo -  (H,W) uint8, 0 background, >0 object
+        spec — спецификации Heightmap
+        mask_u8 из под Yolo — (H,W) uint8, 0 background, >0 object
     Returns:
       color_hm: (S,S,3) uint8
       height_hm: (S,S) float32
@@ -43,13 +89,11 @@ def build_heightmaps(
     pts = xyz.reshape(-1, 3)
     rgb = rgb_u8.reshape(-1, 3)
 
-    # valid depth
     valid = np.isfinite(pts).all(axis=1) & (np.abs(pts).sum(axis=1) > 0)
     if mask_u8 is not None:
         m = mask_u8.reshape(-1)
-        valid = valid & (m > 0)
     else:
-        m = np.zeros((pts.shape[0],), dtype=np.uint8)
+        m = np.zeros(pts.shape[0], dtype=np.uint8)
 
     pts = pts[valid]
     rgb = rgb[valid]
@@ -58,14 +102,12 @@ def build_heightmaps(
     if pts.shape[0] == 0:
         return color_hm, height_hm, mask_hm
 
-    # plane coords
     u_axis, v_axis = spec.plane_axes
     uv = pts[:, [u_axis, v_axis]]
 
-    # bounds filter
     inb = (
-        (uv[:, 0] >= spec.plane_min[0]) & (uv[:, 0] < spec.plane_max[0]) &
-        (uv[:, 1] >= spec.plane_min[1]) & (uv[:, 1] < spec.plane_max[1])
+        (uv[:, 0] >= spec.plane_min[0]) & (uv[:, 0] <= spec.plane_max[0]) &
+        (uv[:, 1] >= spec.plane_min[1]) & (uv[:, 1] <= spec.plane_max[1])
     )
     pts = pts[inb]
     rgb = rgb[inb]
@@ -75,22 +117,40 @@ def build_heightmaps(
     if pts.shape[0] == 0:
         return color_hm, height_hm, mask_hm
 
-    # pixel indices
     pix = np.floor((uv - spec.plane_min[None, :]) / spec.resolution).astype(np.int32)
-    # clamp into [0, S-1]
     pix[:, 0] = np.clip(pix[:, 0], 0, S - 1)
     pix[:, 1] = np.clip(pix[:, 1], 0, S - 1)
 
-    # flip to match your sim convention (size-1 - pix)
     px = (S - 1) - pix[:, 0]
     py = (S - 1) - pix[:, 1]
 
     hvals = pts[:, spec.height_axis].astype(np.float32)
+    linear_idx = py * S + px
 
-    # simplest fill (как у тебя): последнее значение перезаписывает
-    color_hm[py, px] = rgb
-    height_hm[py, px] = hvals
+    # В ячейке оставляем точку с максимальной высотой (верх объекта)
+    sort_key = (linear_idx.astype(np.float64) * 1e6) + hvals
+    sort_idx = np.argsort(sort_key)
+
+    linear_idx = linear_idx[sort_idx]
+    hvals = hvals[sort_idx]
+    rgb = rgb[sort_idx]
+    m = m[sort_idx]
+
+    first_in_pixel = np.ones(linear_idx.shape[0], dtype=bool)
+    first_in_pixel[1:] = (linear_idx[1:] != linear_idx[:-1])
+
+    out_linear = linear_idx[first_in_pixel]
+    out_rgb = rgb[first_in_pixel]
+    out_depth = hvals[first_in_pixel]
+
+    out_y = out_linear // S
+    out_z = out_linear % S
+
+    color_hm[out_y, out_z] = out_rgb
+    height_hm[out_y, out_z] = out_depth
     if mask_u8 is not None:
-        mask_hm[py, px] = m
+        out_mask = m[first_in_pixel]
+        mask_hm[out_y, out_z] = out_mask
 
     return color_hm, height_hm, mask_hm
+

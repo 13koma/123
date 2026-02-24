@@ -1,4 +1,4 @@
-# model_forward.py  (UPDATED for Isaac-5, method="base")
+
 from __future__ import annotations
 
 import os
@@ -70,19 +70,21 @@ class GraspInferenceNode(Node):
         self.declare_parameter("hm_size", 224)
         self.declare_parameter("hm_resolution", 0.001)
         self.declare_parameter("plane_min", [0.438, 0.888])
-        self.declare_parameter("grasp_depth_offset", 0.03)  # == GRASP_DEPTH in sim (base mode)
+        self.declare_parameter("grasp_depth_offset", 0.00)  # == GRASP_DEPTH in sim (base mode)
+        self.declare_parameter("object_depth_margin", 0.10)  # meters: obj = height_hm < max - margin
 
-        # ---- Sync ----
+        # ---- Sync: sync_slop (сек) — макс. разброс времени между color/height/mask,
+        # чтобы ApproximateTimeSynchronizer объединил их в один вызов коллбэка ----
         self.declare_parameter("sync_slop", 0.1)
 
-        # ---- Stabilization ----
-        self.declare_parameter("q_blur_sigma", 3.0)
+        # ---- Stabilization (EMA по позе закомментировано для дебага) ----
         self.declare_parameter("pose_ema_alpha", 0.4)
 
         # ---- TF output ----
-        # If heightmaps are already in "base", you can keep target_frame="base"
         self.declare_parameter("target_frame", "base")
         self.declare_parameter("transform_timeout", 1.0)
+        # Преобразование из координат модели (raw) в camera_link: x_raw=z_cam, y_raw=-x_cam, z_raw=-y_cam
+        self.declare_parameter("apply_model_to_camera_transform", True)
 
         # ---- Read parameters ----
         color_topic = self.get_parameter("color_topic").value
@@ -96,13 +98,23 @@ class GraspInferenceNode(Node):
         self.hm_resolution = float(self.get_parameter("hm_resolution").value)
         self.plane_min = np.array(self.get_parameter("plane_min").value, np.float32)
         self.grasp_depth_offset = float(self.get_parameter("grasp_depth_offset").value)
+        self.object_depth_margin = float(self.get_parameter("object_depth_margin").value)
 
         sync_slop = float(self.get_parameter("sync_slop").value)
-        self.q_blur_sigma = float(self.get_parameter("q_blur_sigma").value)
-        self.pose_ema_alpha = float(self.get_parameter("pose_ema_alpha").value)
+        # self.pose_ema_alpha = float(self.get_parameter("pose_ema_alpha").value)  # отключено для дебага
+        self.pose_ema_alpha = 0.4  # не используется при отключённом EMA
 
         self.target_frame = self.get_parameter("target_frame").value
         self.transform_timeout = float(self.get_parameter("transform_timeout").value)
+        self.apply_model_to_camera = bool(self.get_parameter("apply_model_to_camera_transform").value)
+
+        # Матрица преобразования: координаты модели (raw) -> camera_link
+        # x_raw = z_cam, y_raw = -x_cam, z_raw = -y_cam  =>  x_cam = -y_raw, y_cam = -z_raw, z_cam = x_raw
+        self.model_to_camera_rotation = np.array([
+            [ 0, -1,  0],  # x_cam = -y_raw
+            [ 0,  0, -1],  # y_cam = -z_raw
+            [ 1,  0,  0],  # z_cam = x_raw
+        ], dtype=np.float32)
 
         # ---- TF2 ----
         self.tf_buffer = Buffer()
@@ -142,11 +154,13 @@ class GraspInferenceNode(Node):
 
         # ---- Publishers ----
         self.pub_q_canvas = self.create_publisher(Image, "~/q_canvas", 10)
-        self.pub_grasp_pose_hm = self.create_publisher(PoseStamped, "~/grasp_pose", 10)
-        self.pub_grasp_pose_target = self.create_publisher(PoseStamped, "~/grasp_pose_target", 10)
+        self.pub_q_map_raw = self.create_publisher(Image, "~/q_map_raw", 10)
+        self.pub_grasp_pose_camera = self.create_publisher(PoseStamped, "~/grasp_pose", 10)   # camera_link
+        self.pub_grasp_pose_base = self.create_publisher(PoseStamped, "~/grasp_pose_base", 10)
         self.pub_grasp_pose_gripper = self.create_publisher(PoseStamped, "~/grasp_pose_gripper", 10)
-        self.pub_marker_hm = self.create_publisher(Marker, "~/grasp_marker", 10)
-        self.pub_marker_target = self.create_publisher(Marker, "~/grasp_marker_target", 10)
+        self.pub_marker_camera = self.create_publisher(Marker, "~/grasp_marker_camera", 10)    # синий в camera_link
+        self.pub_marker_base = self.create_publisher(Marker, "~/grasp_marker", 10)           # красный в base
+        self.pub_object_center_base = self.create_publisher(PoseStamped, "~/object_center_base", 10)
 
         # ---- Subscribers (sync 3 topics) ----
         self.sub_color = message_filters.Subscriber(self, Image, color_topic)
@@ -160,18 +174,19 @@ class GraspInferenceNode(Node):
         )
         self.ts.registerCallback(self._on_heightmaps)
 
-        # ---- EMA state ----
-        self._ema_pos: np.ndarray | None = None
+        # ---- EMA state (отключено для дебага: поза без сглаживания) ----
+        # self._ema_pos: np.ndarray | None = None
+        self._ema_pos = None
 
         self.get_logger().info(f"Subscribed to: {color_topic} | {height_topic} | {mask_topic}")
         self.get_logger().info(
             f"hm_size={self.hm_size} res={self.hm_resolution} plane_min={self.plane_min.tolist()} "
             f"grasp_depth_offset={self.grasp_depth_offset}"
         )
+        # self.get_logger().info(f"stabilization: pose_ema_alpha={self.pose_ema_alpha}")  # отключено для дебага
         self.get_logger().info(
-            f"stabilization: blur_sigma={self.q_blur_sigma}, pose_ema_alpha={self.pose_ema_alpha}"
+            f"target_frame={self.target_frame} | apply_model_to_camera={self.apply_model_to_camera}"
         )
-        self.get_logger().info(f"target_frame={self.target_frame}")
 
     def _preprocess(self, color_hm_rgb8: np.ndarray, height_hm: np.ndarray) -> torch.Tensor:
         """
@@ -200,126 +215,171 @@ class GraspInferenceNode(Node):
         if mask_hm.shape != (self.hm_size, self.hm_size):
             return
 
-        x = self._preprocess(color_hm, height_hm)
+
+        trick_hhm = height_hm / 2 + 0.19 
+
+        x = self._preprocess(color_hm, trick_hhm)
 
         # Unet outputs logits -> sigmoid -> q_map in [0,1]
         logits = self.model(x)            # (1,1,H,W)
         q = torch.sigmoid(logits)[0, 0]   # (H,W)
 
-        # valid/object mask
-        valid = np.isfinite(height_hm) & (height_hm != 0)
-        obj = (mask_hm.astype(np.uint8) > 0)
-        if not obj.any():
-            obj = np.ones_like(obj, dtype=bool)
+        q_np = q.detach().cpu().numpy()
 
-        keep = valid & obj
-        if not keep.any():
+        # ----- q_map_raw: карта Q ДО наложения маски (полная карта от модели) -----
+        q_uint8 = (np.clip(q_np, 0.0, 1.0) * 255.0).astype(np.uint8)
+        q_colored = cv2.applyColorMap(q_uint8, cv2.COLORMAP_JET)
+        q_raw_msg = self.bridge.cv2_to_imgmsg(q_colored, encoding="bgr8")
+        q_raw_msg.header.stamp = color_msg.header.stamp
+        q_raw_msg.header.frame_id = color_msg.header.frame_id
+        self.pub_q_map_raw.publish(q_raw_msg)
+
+        # ----- Маска: валидные данные, без верхних 75 строк -----
+        valid = np.isfinite(height_hm) & (height_hm != 0)
+        valid[:75, :] = False
+
+        if not valid.any():
+            self.get_logger().warn("[MASK] valid is EMPTY — skipping")
             return
 
-        q_np = q.detach().cpu().numpy()
+        # ----- Выделение объекта: всё ближе чем (max_depth - margin) -----
+        # max = стена (дальше всех), объект ближе => меньшие значения height_hm
+        max_h = float(np.max(height_hm[valid]))
+        depth_threshold = max_h - self.object_depth_margin
+        obj_by_depth = valid & (height_hm < depth_threshold)
+
+        obj_depth_count = int(np.count_nonzero(obj_by_depth))
+        self.get_logger().info(
+            f"[MASK] valid={int(np.count_nonzero(valid))} | "
+            f"obj_by_depth={obj_depth_count} (max_h={max_h:.4f}, "
+            f"threshold={depth_threshold:.4f}, margin={self.object_depth_margin})"
+        )
+
+        keep = obj_by_depth if obj_by_depth.any() else valid
+
+        if not keep.any():
+            self.get_logger().warn("[MASK] keep is EMPTY — skipping")
+            return
+
         q_np_masked = q_np.copy()
         q_np_masked[~keep] = -1e9
 
-        # blur for stable argmax
-        if self.q_blur_sigma > 0:
-            blurred = cv2.GaussianBlur(q_np_masked, ksize=(0, 0), sigmaX=self.q_blur_sigma)
-            # keep invalid as -1e9
-            blurred[~keep] = -1e9
-            q_arg = blurred
-        else:
-            q_arg = q_np_masked
-
-        flat_idx = int(np.argmax(q_arg))
+        flat_idx = int(np.argmax(q_np_masked))
         row = flat_idx // self.hm_size
         col = flat_idx % self.hm_size
 
-        # ===== pose reconstruction (matches sim policy, base method) =====
+        # ===== POSE RECONSTRUCTION =====
         x_raw = float(height_hm[row, col] + self.grasp_depth_offset)
         y_raw = float(self.plane_min[0] + (self.hm_size - 1 - col) * self.hm_resolution)
         z_raw = float(self.plane_min[1] + (self.hm_size - 1 - row) * self.hm_resolution)
 
-        new_pos = np.array([x_raw, y_raw, z_raw], dtype=np.float64)
-        if self._ema_pos is None:
-            self._ema_pos = new_pos
+        if self.apply_model_to_camera:
+            pos_vec = np.array([x_raw, y_raw, z_raw], dtype=np.float32)
+            pos_camera = self.model_to_camera_rotation @ pos_vec
+            x, y, z = float(pos_camera[0]), float(pos_camera[1]), float(pos_camera[2])
         else:
-            a = self.pose_ema_alpha
-            self._ema_pos = a * new_pos + (1.0 - a) * self._ema_pos
+            x, y, z = x_raw, y_raw, z_raw
 
-        x_s, y_s, z_s = map(float, self._ema_pos)
+        self.get_logger().info(
+            f"RAW=({x_raw:.3f},{y_raw:.3f},{z_raw:.3f}) "
+            f"CAM=({x:.3f},{y:.3f},{z:.3f}) "
+            f"pixel=({row},{col})"
+        )
 
-        pose_hm = PoseStamped()
-        pose_hm.header.stamp = color_msg.header.stamp
-        pose_hm.header.frame_id = color_msg.header.frame_id
-        pose_hm.pose.position.x = x_s
-        pose_hm.pose.position.y = y_s
-        pose_hm.pose.position.z = z_s
-        pose_hm.pose.orientation.w = 1.0  # base method: identity rotation
+        pose_camera = PoseStamped()
+        pose_camera.header.stamp = color_msg.header.stamp
+        pose_camera.header.frame_id = color_msg.header.frame_id
+        pose_camera.pose.position.x = x
+        pose_camera.pose.position.y = y
+        pose_camera.pose.position.z = z
+        pose_camera.pose.orientation.w = 1.0
+        self.pub_grasp_pose_camera.publish(pose_camera)
 
-        self.pub_grasp_pose_hm.publish(pose_hm)
+        # ===== TF: camera_link -> base =====
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.target_frame,
+                pose_camera.header.frame_id,
+                Time(),
+                timeout=Duration(seconds=self.transform_timeout),
+            )
+            pose_base = tf2_geometry_msgs.do_transform_pose_stamped(pose_camera, transform)
+            self.pub_grasp_pose_base.publish(pose_base)
 
-        marker_hm = Marker()
-        marker_hm.header = pose_hm.header
-        marker_hm.ns = "grasp_point_hm"
-        marker_hm.id = 0
-        marker_hm.type = Marker.SPHERE
-        marker_hm.action = Marker.ADD
-        marker_hm.pose = pose_hm.pose
-        marker_hm.scale.x = 0.05
-        marker_hm.scale.y = 0.05
-        marker_hm.scale.z = 0.05
-        marker_hm.color.r = 0.0
-        marker_hm.color.g = 0.0
-        marker_hm.color.b = 1.0
-        marker_hm.color.a = 1.0
-        marker_hm.lifetime = Duration(seconds=2.0).to_msg()
-        self.pub_marker_hm.publish(marker_hm)
+            pose_gripper = PoseStamped()
+            pose_gripper.header = pose_base.header
+            pose_gripper.pose.position.x = pose_base.pose.position.x + (-0.026)
+            pose_gripper.pose.position.y = pose_base.pose.position.y + 0.008
+            pose_gripper.pose.position.z = pose_base.pose.position.z + (-0.12)
+            pose_gripper.pose.orientation.x = pose_base.pose.orientation.x
+            pose_gripper.pose.orientation.y = pose_base.pose.orientation.y
+            pose_gripper.pose.orientation.z = pose_base.pose.orientation.z
+            pose_gripper.pose.orientation.w = pose_base.pose.orientation.w
+            self.pub_grasp_pose_gripper.publish(pose_gripper)
 
-        # ===== optional TF to target_frame =====
-        pose_out = pose_hm
-        if self.target_frame and self.target_frame != pose_hm.header.frame_id:
-            try:
-                transform = self.tf_buffer.lookup_transform(
-                    self.target_frame,
-                    pose_hm.header.frame_id,
-                    Time(),
-                    timeout=Duration(seconds=self.transform_timeout),
-                )
-                pose_out = tf2_geometry_msgs.do_transform_pose_stamped(pose_hm, transform)
-            except Exception as e:
-                self.get_logger().error(f"TF transform failed: {e}")
-                pose_out = pose_hm
+            self.get_logger().info(
+                f"[TF] tcp:     x={pose_base.pose.position.x:.3f} "
+                f"y={pose_base.pose.position.y:.3f} z={pose_base.pose.position.z:.3f}\n"
+                f"[TF] gripper: x={pose_gripper.pose.position.x:.3f} "
+                f"y={pose_gripper.pose.position.y:.3f} z={pose_gripper.pose.position.z:.3f}"
+            )
+        except Exception as e:
+            self.get_logger().error(f"TF transform failed: {e}")
 
-        self.pub_grasp_pose_target.publish(pose_out)
+        # ===== OBJECT CENTER (geometric centroid of depth-filtered object) =====
+        obj_mask_for_center = obj_by_depth if obj_by_depth.any() else keep
+        obj_rows, obj_cols = np.where(obj_mask_for_center)
+        center_row = int(np.mean(obj_rows))
+        center_col = int(np.mean(obj_cols))
+        center_depth = float(np.mean(height_hm[obj_mask_for_center]))
 
-        marker_t = Marker()
-        marker_t.header = pose_out.header
-        marker_t.ns = "grasp_point_target"
-        marker_t.id = 1
-        marker_t.type = Marker.SPHERE
-        marker_t.action = Marker.ADD
-        marker_t.pose = pose_out.pose
-        marker_t.scale.x = 0.05
-        marker_t.scale.y = 0.05
-        marker_t.scale.z = 0.05
-        marker_t.color.r = 1.0
-        marker_t.color.g = 0.0
-        marker_t.color.b = 0.0
-        marker_t.color.a = 1.0
-        marker_t.lifetime = Duration(seconds=2.0).to_msg()
-        self.pub_marker_target.publish(marker_t)
+        cx_raw = float(center_depth + self.grasp_depth_offset)
+        cy_raw = float(self.plane_min[0] + (self.hm_size - 1 - center_col) * self.hm_resolution)
+        cz_raw = float(self.plane_min[1] + (self.hm_size - 1 - center_row) * self.hm_resolution)
 
-        # ----- your existing "tcp -> real gripper" offsets (kept) -----
-        pose_gripper = PoseStamped()
-        pose_gripper.header = pose_out.header
-        pose_gripper.pose = pose_out.pose
+        if self.apply_model_to_camera:
+            cvec = np.array([cx_raw, cy_raw, cz_raw], dtype=np.float32)
+            cvec_cam = self.model_to_camera_rotation @ cvec
+            cx_cam, cy_cam, cz_cam = float(cvec_cam[0]), float(cvec_cam[1]), float(cvec_cam[2])
+        else:
+            cx_cam, cy_cam, cz_cam = cx_raw, cy_raw, cz_raw
 
-        pose_gripper.pose.position.x += -0.026
-        pose_gripper.pose.position.z += -0.12
-        pose_gripper.pose.position.y += 0.008
+        try:
+            center_camera = PoseStamped()
+            center_camera.header.stamp = color_msg.header.stamp
+            center_camera.header.frame_id = color_msg.header.frame_id
+            center_camera.pose.position.x = cx_cam
+            center_camera.pose.position.y = cy_cam
+            center_camera.pose.position.z = cz_cam
+            center_camera.pose.orientation.w = 1.0
 
-        self.pub_grasp_pose_gripper.publish(pose_gripper)
+            tf_center = self.tf_buffer.lookup_transform(
+                self.target_frame,
+                center_camera.header.frame_id,
+                Time(),
+                timeout=Duration(seconds=self.transform_timeout),
+            )
+            center_base = tf2_geometry_msgs.do_transform_pose_stamped(center_camera, tf_center)
 
-        # ===== Q canvas =====
+            center_gripper = PoseStamped()
+            center_gripper.header = center_base.header
+            center_gripper.pose.position.x = center_base.pose.position.x + (-0.026)
+            center_gripper.pose.position.y = center_base.pose.position.y + 0.008
+            center_gripper.pose.position.z = center_base.pose.position.z + (-0.12)
+            center_gripper.pose.orientation = center_base.pose.orientation
+
+            self.pub_object_center_base.publish(center_gripper)
+            self.get_logger().info(
+                f"[CENTER] tcp:     x={center_base.pose.position.x:.3f} "
+                f"y={center_base.pose.position.y:.3f} z={center_base.pose.position.z:.3f}\n"
+                f"[CENTER] gripper: x={center_gripper.pose.position.x:.3f} "
+                f"y={center_gripper.pose.position.y:.3f} z={center_gripper.pose.position.z:.3f} "
+                f"pixel=({center_row},{center_col}) depth={center_depth:.4f}"
+            )
+        except Exception as e:
+            self.get_logger().error(f"TF transform for object center failed: {e}")
+
+        # ===== Q canvas: карта Q ПОСЛЕ маски (только объект) + точка грипа =====
         q_vis = q_np.copy()
         q_vis[~keep] = np.nan
         vmin = np.nanmin(q_vis)
@@ -331,7 +391,9 @@ class GraspInferenceNode(Node):
 
         q_img = (np.nan_to_num(q_norm, nan=0.0) * 255.0).astype(np.uint8)
         heatmap = cv2.applyColorMap(q_img, cv2.COLORMAP_JET)
-        heatmap = cv2.circle(heatmap, (col, row), 6, (0, 0, 255), 2)
+        heatmap[~keep] = 0
+        heatmap = cv2.circle(heatmap, (center_col, center_row), 8, (0, 255, 0), 2)  # green = object center
+        heatmap = cv2.circle(heatmap, (col, row), 6, (0, 0, 255), 2)                 # red = grasp point
 
         q_msg = self.bridge.cv2_to_imgmsg(heatmap, encoding="bgr8")
         q_msg.header.stamp = color_msg.header.stamp
